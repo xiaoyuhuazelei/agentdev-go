@@ -1,0 +1,5 @@
+.env
+.agent/
+*.exe
+.workbuddy/
+*.miora
