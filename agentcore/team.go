@@ -30,7 +30,18 @@ type DelegateTool struct {
 	OnTask         func(step int, task string)
 	MaxDelegations int // 默认 6, 防止规划者反复派活陷入循环
 	steps          int
+	failures       int // 执行者报错的委派次数, 供 Team 反思判断
 }
+
+func (d *DelegateTool) limit() int {
+	if d.MaxDelegations <= 0 {
+		return 6
+	}
+	return d.MaxDelegations
+}
+
+// Failures 返回执行者报错的委派次数
+func (d *DelegateTool) Failures() int { return d.failures }
 
 func (d *DelegateTool) Name() string           { return "delegate_task" }
 func (d *DelegateTool) RequiresApproval() bool { return false }
@@ -65,10 +76,7 @@ func (d *DelegateTool) RunContext(ctx context.Context, args map[string]any) (str
 	if d.Executor == nil {
 		return "", errors.New("执行者未配置")
 	}
-	limit := d.MaxDelegations
-	if limit <= 0 {
-		limit = 6
-	}
+	limit := d.limit()
 	if d.steps >= limit {
 		return "", fmt.Errorf("已达到最大委派次数 %d, 请基于已有结果给出最终答案", limit)
 	}
@@ -78,7 +86,13 @@ func (d *DelegateTool) RunContext(ctx context.Context, args map[string]any) (str
 	}
 	out, err := d.Executor.Ask(ctx, task)
 	if err != nil {
-		return "", fmt.Errorf("执行者未能完成任务 %q: %w", task, err)
+		// 上层主动取消时原样返回, 不把中断当成任务失败去引导重试
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		d.failures++
+		return "", fmt.Errorf("第 %d 次委派失败: %v。请反思失败原因(任务是否过大? 描述是否缺关键信息?), 调整后重新委派, 还可委派 %d 次; 若确实无法完成请如实告知用户",
+			d.steps, err, limit-d.steps)
 	}
 	return out, nil
 }
@@ -90,11 +104,17 @@ type Team struct {
 	Executor *Session
 	delegate *DelegateTool
 	Verbose  bool
+
+	// Reflect 开启「规划者自检反思」: 规划者给出回答后先过一遍检查,
+	// 不合格(空答案/自称未完成)就带着反思提示重新思考, 必要时补充委派。
+	Reflect        bool
+	MaxReflections int                                 // 默认 2, 防止反思循环烧 token
+	Reflector      func(question, answer string) error // 自定义检查; nil 用 UnfinishedAnswer
 }
 
 // NewTeam 装配一个规划者-执行者团队。两个角色可以共用同一个模型, 也可以分别指定不同模型。
 func NewTeam(plannerModel, executorModel *DeepSeekModel, executorTools []Tool) *Team {
-	t := &Team{Verbose: true}
+	t := &Team{Verbose: true, Reflect: true, MaxReflections: 2}
 	t.delegate = &DelegateTool{
 		OnTask: func(step int, task string) {
 			if t.Verbose {
@@ -150,15 +170,65 @@ func (t *Team) SetStream(plannerDelta, executorDelta func(string)) {
 // Reset 同时清空两个角色的记忆, 并恢复各自的 system 提示
 func (t *Team) Reset() {
 	t.delegate.steps = 0
+	t.delegate.failures = 0
 	t.Planner.Reset()
 	t.Executor.Reset()
 	t.Planner.SetSystemPrompt(DefaultPlannerPrompt)
 	t.Executor.SetSystemPrompt(DefaultExecutorPrompt)
 }
 
-// Ask 由规划者接单, 内部按需委派执行者, 最后返回规划者的总结
+// UnfinishedAnswer 是默认的反思检查: 只在回答明显没交差时要求重来,
+// 判据刻意保守(空答案/明确自称失败), 避免对正常回答反复返工。
+func UnfinishedAnswer(_, answer string) error {
+	a := strings.TrimSpace(answer)
+	if a == "" {
+		return errors.New("回答为空")
+	}
+	for _, kw := range []string{"未能完成", "无法完成", "任务失败", "没有完成"} {
+		if strings.Contains(a, kw) {
+			return fmt.Errorf("回答里出现未完成信号 %q", kw)
+		}
+	}
+	return nil
+}
+
+// Ask 由规划者接单, 内部按需委派执行者, 最后返回规划者的总结。
+// 开启 Reflect 时, 回答先过自检; 不通过就把反思提示喂回规划者重来(有次数上限)。
 func (t *Team) Ask(ctx context.Context, question string) (string, error) {
-	return t.Planner.Ask(ctx, question)
+	answer, err := t.Planner.Ask(ctx, question)
+	if err != nil {
+		return "", err
+	}
+	if !t.Reflect {
+		return answer, nil
+	}
+	check := t.Reflector
+	if check == nil {
+		check = UnfinishedAnswer
+	}
+	limit := t.MaxReflections
+	if limit <= 0 {
+		limit = 2
+	}
+	for i := 1; i <= limit; i++ {
+		reason := check(question, answer)
+		if reason == nil {
+			return answer, nil
+		}
+		// 委派额度用尽时再反思也没法补做, 直接如实返回当前回答
+		if t.delegate.steps >= t.delegate.limit() {
+			return answer, nil
+		}
+		if t.Verbose {
+			fmt.Printf("  [反思 %d] %s, 让规划者重新检查并补做\n", i, reason)
+		}
+		nudge := fmt.Sprintf("%s你刚才的回答没有完成用户任务(%s)。请反思: 是任务拆得不对、委派描述缺关键信息, 还是没采用执行者的回报? 需要时调整任务后用 delegate_task 重新委派, 再给出完整回答; 若确实做不到, 直接说明卡在哪里。", ReflectPrefix, reason)
+		answer, err = t.Planner.Ask(ctx, nudge)
+		if err != nil {
+			return "", err
+		}
+	}
+	return answer, nil
 }
 
 // Messages 返回规划者的上下文快照, 里面包含完整的委派与回报记录
@@ -169,6 +239,11 @@ func (t *Team) Messages() []ChatMessage {
 // Delegations 返回本次团队运行已派发的子任务数
 func (t *Team) Delegations() int {
 	return t.delegate.steps
+}
+
+// Failures 返回本次团队运行中执行者报错的委派次数
+func (t *Team) Failures() int {
+	return t.delegate.failures
 }
 
 // IndentDelta 给流式分片按行加前缀, 让规划者与执行者的输出能区分开。

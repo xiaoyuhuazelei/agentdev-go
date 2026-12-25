@@ -17,6 +17,15 @@ type Config struct {
 	Model     string
 	SessionID string
 	Stream    bool // 默认 true, AGENT_STREAM=0/false 可关闭
+	Thinking  bool // 默认 false(请求体带 thinking: disabled), AGENT_THINKING=1/true/on 开启深度思考
+}
+
+func truthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func LoadConfig() (Config, error) {
@@ -32,6 +41,7 @@ func LoadConfig() (Config, error) {
 		Model:     strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL")),
 		SessionID: strings.TrimSpace(os.Getenv("AGENT_SESSION_ID")),
 		Stream:    stream,
+		Thinking:  truthy(os.Getenv("AGENT_THINKING")),
 	}
 	if cfg.APIKey == "" {
 		return cfg, errors.New("没找到 DEEPSEEK_API_KEY, 请看 CONFIG.md 配置 .env")
@@ -83,6 +93,7 @@ func NewModel(cfg Config) *DeepSeekModel {
 		BaseURL:   cfg.BaseURL,
 		Model:     cfg.Model,
 		SessionID: cfg.SessionID,
+		Thinking:  cfg.Thinking,
 		OnRetry: func(attempt int, wait time.Duration, reason string) {
 			fmt.Printf("  [重试 %d] %s, 等待 %s\n", attempt, reason, wait.Round(time.Millisecond))
 		},

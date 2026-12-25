@@ -102,18 +102,18 @@ flowchart TB
 
 | 文件 | 职责 | 行数 |
 |---|---|---|
-| `config.go` | `Config`、`LoadConfig()`、极简 `.env` 解析、`NewModel` | 90 |
+| `config.go` | `Config`（含 `Stream`/`Thinking` 开关）、`LoadConfig()`、极简 `.env` 解析、`NewModel` | 101 |
 | `message.go` | `ChatMessage`、`ToolCall`（OpenAI 兼容消息模型） | 19 |
 | `tool.go` | `Tool`、`ContextTool`、`ApprovalFunc`、`Calculator`、`NowTool` | 116 |
-| `session.go` | `Session` 主循环、`AskOnce`、`trim`、审批闸门、流式/存档集成、输出行状态 | 263 |
-| `model.go` | `DeepSeekModel.Chat/ChatStream`、请求构造、端点适配、指数退避重试 | 324 |
+| `session.go` | `Session` 主循环、`AskOnce`、`trim`、审批闸门、流式/存档集成、中断收尾 `finishInterrupted`、输出行状态 | 319 |
+| `model.go` | `DeepSeekModel.Chat/ChatStream`、请求构造（`thinking` 可配）、端点适配、指数退避重试 | 331 |
 | `stream.go` | `consumeSSE`、`toolCallAccum`（按 `index` 拼分片） | 146 |
 | `store.go` | `Store` 接口、`FileStore`、`validatePairing` | 110 |
 | `filetool.go` | `FileTools.safePath`、路径黑名单、`list_files`/`read_file`/`write_file`、`Preview` | 237 |
-| `team.go` | `Team`、`DelegateTool`、双角色 system 提示、`IndentDelta` | 195 |
-| `*_test.go` | 6 个离线测试文件，覆盖全部核心机制 | 1052 |
+| `team.go` | `Team`、`DelegateTool`（失败指引 + 计数）、反思 `UnfinishedAnswer`、双角色 system 提示、`IndentDelta` | 270 |
+| `*_test.go` | 9 个离线测试文件，覆盖全部核心机制 | 1386 |
 
-入口层：`step1/main.go`（159）、`step2/main.go`（47）、`step3/main.go`（168）、`step4/main.go`（170）。入口只做三件事：**读配置 → 装配组件 → 处理终端 IO**，不含任何协议或循环逻辑。
+入口层：`step1/main.go`（159）、`step2/main.go`（47）、`step3/main.go`（186）、`step4/main.go`（188）。入口只做三件事：**读配置 → 装配组件 → 处理终端 IO**，不含任何协议或循环逻辑；Ctrl+C 监听也只在入口装配（`signal.NotifyContext`）。
 
 ---
 
@@ -275,7 +275,7 @@ assistant: 123 × 456 = 56088。当前时间是 ...
 | `BaseURL` 可写全路径或只写 base | 若不以 `/chat/completions` 结尾则自动补上 |
 | OpenCode Go 要求 `x-opencode-session` + 自定义 `User-Agent` | 检测 `BaseURL` 含 `opencode.ai` 时自动附加；ID 来自 `AGENT_SESSION_ID`，保持稳定以利用缓存 |
 | 模型 ID 不同 | 按端点自动选默认值（`deepseek-v4.1-flash` / `deepseek-flash`），可被 `DEEPSEEK_MODEL` 覆盖 |
-| 思考模式 | 请求体固定 `thinking: {"type": "disabled"}`，响应快、结构简单 |
+| 思考模式 | 默认带 `thinking: {"type": "disabled"}`（快、省 token）；`AGENT_THINKING=1` 时省略该字段走模型默认深度思考（`Config.Thinking` → `DeepSeekModel.Thinking`） |
 
 **重试策略**（`DeepSeekModel.request`）：
 
@@ -362,6 +362,46 @@ sequenceDiagram
 
 **为什么这样设计**：复用而不是另起炉灶。委派就是一次工具调用，于是重试、审批、流式、存档、裁剪全部自动生效——这也是 OpenCode / Claude Code 等子 Agent 机制的极简版本。
 
+### 6.7 优雅中断：上下文取消 + 现场修补 + 落盘
+
+**问题**：长任务跑到一半按 Ctrl+C，进程直接退出会留下「`assistant(tool_calls)` 已入历史、对应的 `tool` 消息还没写」的半截上下文——不修补的话下次启动 `Load()` 的配对校验会直接拒绝存档；而且已经查到的中间结果全丢了。
+
+**方案**：中断是一等公民，走三条已有的不变式补齐。
+
+| 环节 | 做法 |
+|---|---|
+| 入口 | `step3` / `step4` 每次提问用 `signal.NotifyContext(context.Background(), os.Interrupt)` 得到可取消 `ctx`，`Ask` 返回后立刻 `stop()`；Ctrl+C 只取消本轮，进程不退出 |
+| 取消传播 | `http.NewRequestWithContext` 中断在途请求；`ContextTool` 把 `ctx` 传给子 Agent（`DelegateTool.RunContext` → 执行者 `Session.Ask`）；`waitRetry` 的 `select` 立刻结束退避 |
+| 检测点 | `Ask` 每步开头、模型返回后、每个 `tool_call` 执行前检查 `ctx.Err()`；一旦取消进入收尾 |
+| 收尾 `finishInterrupted` | ① 从末尾找最近的 `assistant(tool_calls)`，给没回结果的 `tool_call` 补 `错误: 本轮已被用户中断, 该工具没有执行`；② 追加 `assistant` 消息 `[已中断] 用户中途取消了本轮, 本轮未完成。`；③ 立即 `persist()` |
+| 区分中断与报错 | `Ask` 返回 `ctx.Err()`，CLI 用 `errors.Is(err, context.Canceled)` 打印 `[已中断] 本轮取消, 已完成的进度已保存`，不当作故障 |
+
+**为什么补 `tool` 消息而不是删掉半轮**：删掉等于丢掉已完成的工具结果；补占位既满足 API 配对契约，又让模型在下一轮看到「上次那个工具没跑完」，用户说「接着刚才的」时它能续上。
+
+### 6.8 规划者反思：交付前自检 + 有界重试
+
+**问题**：规划者有时一遇到执行者报错就急着交差（「很抱歉，未能完成」），或把失败当结论直接抛给用户，而不是按执行者的回报调整任务重来。
+
+**方案**（`Team.Reflect`，默认开启）：
+
+```text
+Planner.Ask(question) → answer
+        │
+        ▼
+  自检 check(question, answer)   ← 默认 UnfinishedAnswer, 可用 team.Reflector 替换
+   ├─ 通过 → 直接返回
+   └─ 未通过且还有委派额度 → 往规划者上下文追加 user("[反思] 你刚才的回答没有完成用户任务(...)")
+        → Planner.Ask(nudge) → 回到自检
+   次数上限 MaxReflections(默认 2)、委派额度上限 6, 两者都让循环必然终止
+```
+
+| 要点 | 说明 |
+|---|---|
+| 保守判据 | `UnfinishedAnswer` 只看「空答案」与 4 个明确失败词（未能完成/无法完成/任务失败/没有完成）；真实回归里「读取失败……文件不存在」**不触发**——重试也读不到不存在的文件，只会白烧 token |
+| 失败指引 | 执行者报错时 `DelegateTool` 返回 `第 N 次委派失败: ...。请反思失败原因..., 还可委派 M 次`，把「原样重派」引导成「改描述再派」；失败次数记在 `Failures()` |
+| 不计入用户轮数 | 反思提示带 `ReflectPrefix`（`[反思] `），`CountUsers` 跳过它，`/history` 与恢复提示的轮数仍是真实提问数 |
+| 可关可换 | `team.Reflect = false` 关闭；`team.Reflector` 注入自定义检查（例如「回答必须含文件名和行号」） |
+
 ---
 
 ## 7. 架构演进路线
@@ -397,6 +437,9 @@ go run ./step4 "先列出根目录，再告诉我 step2/main.go 有多少行"
 | `agentcore/store_test.go` | 往返一致、重启恢复、裁剪与重置同步、损坏存档、保存失败不丢回答 |
 | `agentcore/filetool_test.go` | 路径越界、黑名单逐段检查、读/列目录/写三处安全边界、写入上限 |
 | `agentcore/team_test.go` | 委派闭环、审批透传、上限与 ctx 取消、角色流式前缀 |
+| `agentcore/interrupt_test.go` | 工具执行中断补占位、等待模型中断落盘、配对数不变式 |
+| `agentcore/reflect_test.go` | 未完成回答触发反思并补委派、可关闭、次数有界、委派失败带反思指引 |
+| `agentcore/thinking_test.go` | 请求体是否带 `thinking` 字段随 `Thinking` 切换、`truthy` 解析 |
 
 **分层验证原则**：离线单测用 `httptest` 假服务器与临时目录，保证协议与边界条件可重复、零成本；真实模型回归只用于验证端点兼容与端侧体验（含流式排版、审批交互、跨进程恢复）。真实回归产生的临时文件与 `.agent/` 存档均需清理。
 
@@ -429,16 +472,17 @@ func (GrepTool) Run(args map[string]any) (string, error) { /* 复用 safePath */
 
 | 限制 | 影响 | 可能的方向 |
 |---|---|---|
-| `thinking: {"type": "disabled"}` 写死 | 无法按需启用深度思考 | 做成配置项并兼容思考内容字段 |
+| 反思判据是关键词匹配 | 措辞刁钻的「假完成」会漏判，换了说法又可能误判 | 换成 LLM 自评（结构化输出 `done: true/false`）或规则+模型两级 |
+| 「完成」类中断只能按 Ctrl+C 触发 | 无法从代码里主动要求「停在这一步」 | 暴露 `Session.Ask` 的 ctx 已是现成入口，加 `/stop` 或超时预算即可 |
 | `stdoutLineOpen` 是包级全局变量 | 并发多 Agent 输出会串扰 | 每个输出流独立持有行状态 |
 | 无 token 预算统计 | 只能按轮数裁剪，长工具输出可能撑爆上下文 | 按 token 估算 + 工具输出截断 |
 | `Team` 固定规划者/执行者双角色 | 不能直接表达并行多子 Agent | 角色注册表 + 动态路由 |
-| `DelegateTool.steps` 不随存档恢复 | 重启后本轮委派计数归零（`CONFIG.md` 中 `/history` 显示「本轮委派」） | 把计数纳入存档元数据 |
-| 无 Ctrl+C 优雅停止 | 中途退出不保存当前现场 | 信号监听 + 上下文取消 + 中断时持久化 |
+| `DelegateTool.steps`/`failures` 不随存档恢复 | 重启后本轮委派计数归零（`CONFIG.md` 中 `/history` 显示「本轮委派」） | 把计数纳入存档元数据 |
+| 中途被强制杀死（非 Ctrl+C，如关窗口/断电） | 当前轮未落盘，恢复到最后一次成功保存 | 每次工具结果后追加式落盘（WAL） |
 | 没有外部副作用沙箱 | 文件工具只在路径层设限 | 容器/工作树隔离、命令白名单 |
 
 ---
 
 ## 11. 一句话总结
 
-`agentcore` 的本质是**一个核心源码 1500 行（连同 6 个离线测试共 2552 行）的极简 Agent 框架**：`Session` 用「模型 → 工具 → 观察」的循环掌握控制权，通过 `Tool` / `ApprovalFunc` / `Store` / `OnDelta` / `ContextTool` 五个插槽把外部能力反向接进来；`Team` 则把「委派」本身也变成一种工具，从而让多 Agent 协作成为同一套循环的自然延伸。
+`agentcore` 的本质是**一个核心源码约 1650 行（连同 9 个离线测试共约 3035 行）的极简 Agent 框架**：`Session` 用「模型 → 工具 → 观察」的循环掌握控制权，通过 `Tool` / `ApprovalFunc` / `Store` / `OnDelta` / `ContextTool` 五个插槽把外部能力反向接进来；`Team` 则把「委派」本身也变成一种工具，从而让多 Agent 协作成为同一套循环的自然延伸；中断收尾与反思重试都建立在同一组不变式（工具配对、步数有界、裁剪有界）之上。

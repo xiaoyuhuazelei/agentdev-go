@@ -8,6 +8,17 @@ import (
 	"strings"
 )
 
+// InterruptedNotice 是用户中途取消本轮时写入上下文的标记消息。
+// 带着它, 下一次提问时模型能知道上一轮被打断过, 而不是面对一个没有回答的用户问题。
+const InterruptedNotice = "[已中断] 用户中途取消了本轮, 本轮未完成。"
+
+// interruptedObservation 是补在「未执行的 tool_call」后面的占位结果,
+// 作用是保住 assistant(tool_calls) 与 tool 消息的配对不变式, 否则存档下次加载会被拒。
+const interruptedObservation = "错误: 本轮已被用户中断, 该工具没有执行"
+
+// ReflectPrefix 标记由 Team 反思机制注入的提示, 不计入用户提问轮数
+const ReflectPrefix = "[反思] "
+
 // stdoutLineOpen 记录 CLI 流式输出是否停在半行, 用于避免流式文本与工具轨迹粘在一行。
 // 仅面向单进程 CLI 场景; 若做并发多 Agent 输出, 应改成每个输出流独立持有该状态。
 var stdoutLineOpen bool
@@ -135,10 +146,17 @@ func (s *Session) SetSystemPrompt(prompt string) {
 
 // Ask 处理一轮提问: 追加 user -> 循环调用模型与工具 -> 追加 assistant。
 // messages 是 Session 的字段, 所以下一轮能看到前面所有轮次。
+//
+// 中断语义: ctx 被取消(Ctrl+C 或上游超时)时, 不丢弃已完成的进度, 而是把本轮
+// 收尾成「配对完整 + 带中断标记」的合法上下文并立即落盘, 然后返回 ctx.Err()。
 func (s *Session) Ask(ctx context.Context, question string) (string, error) {
 	s.messages = append(s.messages, ChatMessage{Role: "user", Content: question})
 
 	for step := 1; step <= s.maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			s.finishInterrupted()
+			return "", err
+		}
 		var reply ChatMessage
 		var err error
 		if s.Stream && s.OnDelta != nil {
@@ -152,6 +170,10 @@ func (s *Session) Ask(ctx context.Context, question string) (string, error) {
 			reply, err = s.model.Chat(ctx, s.messages, s.tools)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				s.finishInterrupted()
+				return "", ctx.Err()
+			}
 			return "", err
 		}
 		s.messages = append(s.messages, reply)
@@ -163,6 +185,10 @@ func (s *Session) Ask(ctx context.Context, question string) (string, error) {
 		}
 		EnsureNewline()
 		for _, call := range reply.ToolCalls {
+			if ctx.Err() != nil {
+				s.finishInterrupted()
+				return "", ctx.Err()
+			}
 			if s.Verbose {
 				label := "  [工具]"
 				if t, ok := s.registry[call.Function.Name]; ok && t.RequiresApproval() {
@@ -184,6 +210,36 @@ func (s *Session) Ask(ctx context.Context, question string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("超过最大步数 %d, 任务没做完", s.maxSteps)
+}
+
+// finishInterrupted 把被中断的本轮整理成合法上下文: 补齐未回应的 tool_call、
+// 追加中断标记, 然后落盘。保证「已完成的部分不丢, 存档还能被下次启动加载」。
+func (s *Session) finishInterrupted() {
+	// 从末尾往前找最近的 assistant(tool_calls), 给它缺的 tool 消息补占位
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Role == "tool" {
+			continue
+		}
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			answered := make(map[string]bool, len(m.ToolCalls))
+			for j := i + 1; j < len(s.messages) && s.messages[j].Role == "tool"; j++ {
+				answered[s.messages[j].ToolCallID] = true
+			}
+			for _, tc := range m.ToolCalls {
+				if !answered[tc.ID] {
+					s.messages = append(s.messages, ChatMessage{
+						Role:       "tool",
+						ToolCallID: tc.ID,
+						Content:    interruptedObservation,
+					})
+				}
+			}
+		}
+		break
+	}
+	s.messages = append(s.messages, ChatMessage{Role: "assistant", Content: InterruptedNotice})
+	s.persist()
 }
 
 func (s *Session) execute(ctx context.Context, call ToolCall) string {
@@ -255,7 +311,7 @@ func firstLine(s string, max int) string {
 func CountUsers(msgs []ChatMessage) int {
 	n := 0
 	for _, m := range msgs {
-		if m.Role == "user" {
+		if m.Role == "user" && !strings.HasPrefix(m.Content, ReflectPrefix) {
 			n++
 		}
 	}

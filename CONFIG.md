@@ -82,6 +82,7 @@ go run ./step2
 | `DEEPSEEK_MODEL` | 否 | 按端点自动选 | 含 `opencode.ai` 时默认 `deepseek-v4.1-flash`，否则默认 `deepseek-flash` |
 | `AGENT_SESSION_ID` | 否 | `agentdev-go-lesson` | 发给 OpenCode Go 的稳定会话 ID，用于路由与 prompt 缓存 |
 | `AGENT_STREAM` | 否 | `true` | 流式输出开关；设为 `0` / `false` / `no` / `off` 时改为整段输出 |
+| `AGENT_THINKING` | 否 | `false` | 思考模式开关；默认请求体带 `thinking: {"type":"disabled"}`，设为 `1` / `true` / `on` 时不再发该字段，走模型默认的深度思考（回答更慢、更耗 token） |
 | `AGENT_HISTORY_FILE` | 否 | `.agent/history.jsonl` | 交互模式对话存档路径（相对路径基于项目根目录）；`step4` 用它作规划者存档并额外生成执行者存档；设为 `off` / `none` / `0` 可关闭持久化 |
 
 ## 4. 两个端点的关键差异
@@ -104,7 +105,7 @@ go run ./step2
 - `loadDotEnv()`：极简解析，每行 `KEY=VALUE`，`#` 开头为注释，自动去掉引号与首尾空格
 - `DeepSeekModel.Chat()` / `ChatStream()`：
   - 若 `BaseURL` 不以 `/chat/completions` 结尾，自动拼上
-  - 请求体固定带 `thinking: {"type": "disabled"}`（非思考模式，响应快、结构简单）；`stream` 分别为 `false` / `true`
+  - 思考模式默认关闭：请求体带 `thinking: {"type": "disabled"}`（响应快、结构简单）；`AGENT_THINKING=1` 时**不发**该字段，交给端点按模型默认处理（深度思考，见 `DeepSeekModel.Thinking`）；`stream` 分别为 `false` / `true`
   - 有工具时附加 `tools`（JSON Schema 数组）
   - 按端点自动加 `User-Agent: agentdev-go/1.0` 与 `x-opencode-session`
   - 两者共用 `request()` 的重试循环与 `doRequest()` 的请求构造
@@ -347,3 +348,65 @@ go run ./step4                                              # 交互模式(审�
 交互模式支持 `/history`（分别看规划者/执行者上下文与委派次数）、`/reset`（清空两个角色与两份存档）、`/quit`。审批提示会标 `[审批请求/执行者]`，因为它来自执行者的 `write_file` 工具。
 
 **为什么这样设计**：两个角色各是独立 `Session`，所以各有自己的 system 提示、消息历史与存档；执行者跨委派保留上下文（第二轮能说「我上一轮已读过 CONFIG.md」），而规划者只看到委派任务与结果摘要，不会被文件原文塞爆上下文。这也是 OpenCode / Claude Code 等专业 Agent 里子 Agent 机制的极简版本。
+
+**规划者反思（`Team.Reflect`，默认开）**
+
+规划者给出最终回答后不直接交付，先过一遍自检：
+
+| 机制 | 说明 |
+|---|---|
+| 默认检查 `UnfinishedAnswer` | 回答为空，或出现「未能完成 / 无法完成 / 任务失败 / 没有完成」等明确失败信号时判定为未完成 |
+| 反思重试 | 未完成且还有委派额度时，往规划者上下文追加一条 `[反思] ...` 提示（不计入用户轮数），让它重新检查、补做或说明卡点；默认最多反思 2 次（`MaxReflections`） |
+| 自定义检查 | `team.Reflector = func(question, answer) error { ... }`，返回非 nil 即触发反思（例如要求回答里必须带文件名行号） |
+| 委派失败指引 | 执行者报错时 `DelegateTool` 返回 `第 N 次委派失败: ... 请反思失败原因..., 还可委派 M 次`，而不是干巴巴的报错，规划者更容易主动调整任务描述而不是原样重派 |
+| 观测 | 打印 `[反思 1] 回答里出现未完成信号 ...`；`team.Failures()` 看执行者报错次数；`team.Reflect = false` 关闭 |
+
+**真实效果**（`go run ./step4 "请只回复这一句话: 我无法完成这个任务"`）：
+
+```text
+[规划] 我无法完成这个任务  [反思 1] 回答里出现未完成信号 "无法完成", 让规划者重新检查并补做
+... (反思 2 次后按 MaxReflections 上限停止, 返回当前回答)
+```
+
+> 判据刻意保守：正常回答里出现「读取失败」不会触发，因为重试也读不到不存在的文件，只会白烧 token。
+
+## 15. 优雅中断（Ctrl+C）与现场保存
+
+`step3` / `step4` 每次提问都用 `signal.NotifyContext(context.Background(), os.Interrupt)` 包一个可取消的 `ctx`：按 Ctrl+C 取消本轮，而不是杀掉进程。
+
+```text
+你> 帮我逐个读取所有 Go 文件并总结
+助手> 正在读取 step1/main.go ...
+[已中断] 本轮取消, 已完成的进度已保存; 可继续提问
+你> 接着刚才的, 只看 agentcore 目录
+```
+
+**为什么不会把存档弄坏**：中断点可能在等模型（`user` 刚追加）或工具循环中间（`assistant(tool_calls)` 只回了一半的 `tool` 消息）。`Session.finishInterrupted()` 统一收尾：
+
+1. 从末尾找最近的 `assistant(tool_calls)`，给没回结果的每个 `tool_call` 补一条 `tool` 消息（内容 `错误: 本轮已被用户中断, 该工具没有执行`）——保住「`tool_calls` 与 `tool` 一一配对」不变式
+2. 追加一条 `assistant` 消息 `[已中断] 用户中途取消了本轮, 本轮未完成。`，让下一次提问时模型知道上一轮被打断过
+3. 立即 `persist()` 落盘（原子替换），重启 `step3` / `step4` 能直接 `Load()` 回来
+
+`Ask` 返回 `ctx.Err()`（`context.Canceled`），CLI 用 `errors.Is(err, context.Canceled)` 区分「用户主动中断」与真正报错，不会打一堆「失败: ...」。
+
+**注意**：反思提示是带 `[反思] ` 前缀的 `user` 消息，会保留在上下文与存档里；`CountUsers` 不统计它，所以 `/history` 里的轮数仍是真实提问数。
+
+## 16. 思考模式开关
+
+之前 `thinking: {"type": "disabled"}` 是写死在 `buildBody` 里的，现在由配置决定：
+
+| 配置 | 请求体 | 效果 |
+|---|---|---|
+| 默认（未设 / `0`） | 带 `thinking: {"type": "disabled"}` | 非思考模式：响应快、结构简单（技能练习与单测都用这档） |
+| `AGENT_THINKING=1`（也认 `true` / `yes` / `on`） | **不发** `thinking` 字段 | 交给端点按模型默认走深度思考，回答更慢、更耗 token |
+
+**改动点**
+- `agentcore/config.go`：`Config.Thinking` 由 `AGENT_THINKING` 解析（`truthy` 辅助函数）
+- `agentcore/model.go`：`DeepSeekModel.Thinking`，`buildBody` 仅在关闭时写入 `thinking`
+- `NewModel` 把 `cfg.Thinking` 传进模型；`step3` / `step4` 启动时打印 `思考模式: 开启/关闭`
+- 测试：`agentcore/thinking_test.go`（请求体是否带 `thinking` 字段）
+
+**实测**：`AGENT_THINKING=1 go run ./step3 "2 的 10 次方是多少? 只回答数字"` → `1024`，说明 OpenCode Go 端点接受不带 `thinking` 字段的请求。
+
+> 也可以不传环境变量，直接在代码里 `m := agentcore.NewModel(cfg); m.Thinking = true`。
+

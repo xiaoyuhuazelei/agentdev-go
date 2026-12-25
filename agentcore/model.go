@@ -24,6 +24,10 @@ type DeepSeekModel struct {
 	Model     string
 	SessionID string
 
+	// Thinking 控制请求体是否带 thinking 字段:
+	// false(默认) 带 {"type":"disabled"} 走快模式; true 时不带该字段, 交给模型默认(深度思考)。
+	Thinking bool
+
 	// 重试策略: 0 值会使用下面的默认配置
 	MaxRetries     int           // 最多重试次数(不含首次请求), 默认 3
 	BaseDelay      time.Duration // 首次退避基准, 默认 500ms
@@ -113,7 +117,10 @@ func (m *DeepSeekModel) buildBody(messages []ChatMessage, tools []Tool, stream b
 		"model":    m.Model,
 		"messages": messages,
 		"stream":   stream,
-		"thinking": map[string]any{"type": "disabled"},
+	}
+	// 默认关闭思考模式; 开启时干脆不发 thinking 字段, 由端点按模型默认行为处理
+	if !m.Thinking {
+		body["thinking"] = map[string]any{"type": "disabled"}
 	}
 	if len(tools) > 0 {
 		specs := make([]map[string]any, 0, len(tools))

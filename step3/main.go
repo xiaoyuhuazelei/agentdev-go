@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 
@@ -75,8 +76,14 @@ func main() {
 	if len(os.Args) > 1 {
 		q := strings.Join(os.Args[1:], " ")
 		fmt.Println("助手>")
-		answer, err := session.Ask(context.Background(), q)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		answer, err := session.Ask(ctx, q)
+		stop()
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				fmt.Println("\n[已中断] 本轮已取消")
+				return
+			}
 			fmt.Println("失败:", err)
 			return
 		}
@@ -113,6 +120,11 @@ func main() {
 	})
 
 	fmt.Println("Agent 已启动, 工作目录:", root)
+	if cfg.Thinking {
+		fmt.Println("思考模式: 开启 (AGENT_THINKING=1)")
+	} else {
+		fmt.Println("思考模式: 关闭 (可用 AGENT_THINKING=1 开启)")
+	}
 	if historyPath != "" {
 		turns := agentcore.CountUsers(session.Messages())
 		if turns > 0 {
@@ -154,8 +166,14 @@ func main() {
 			continue
 		}
 		fmt.Println("助手>")
-		answer, err := session.Ask(context.Background(), line)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		answer, err := session.Ask(ctx, line)
+		stop()
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				fmt.Println("\n[已中断] 本轮取消, 已完成的进度已保存; 可继续提问")
+				continue
+			}
 			fmt.Println("失败:", err)
 			continue
 		}
